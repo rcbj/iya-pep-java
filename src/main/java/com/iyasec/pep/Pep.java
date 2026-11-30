@@ -612,7 +612,10 @@ public final class Pep implements AutoCloseable {
         }
         ObjectNode body = Bodies.evaluationBody(declaredOnly(subject, roots), access, config.application, config.supportedObligations);
         long cacheFor = config.permitCacheMs;
-        String cacheKey = body.toString();
+        // The key is the request with every object's members in key order,
+        // so the same properties handed over in another order are the same
+        // (subject, action, resource) and hit the cache.
+        String cacheKey = Json.canonical(body);
         if (cacheFor > 0 && !serviceFailing.get()) {
             synchronized (permitsLock) {
                 CachedPermit cached = permits.get(cacheKey);

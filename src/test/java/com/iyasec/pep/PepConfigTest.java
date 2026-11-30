@@ -42,6 +42,27 @@ class PepConfigTest {
     }
 
     @Test
+    void aNumberMustBeAJsonInteger() throws Exception {
+        // Rust reads each with as_u64(), which refuses every JSON float,
+        // an integral one such as 15000.0 included.
+        for (String text : new String[] {"15000.0", "1.5e4", "15000.5", "-1", "\"15000\"", "true",
+                "99999999999999999999999"}) {
+            ObjectNode section = Json.object();
+            section.put("name", "pep-1");
+            section.put("assertionKey", "/k.pem");
+            section.set("pollIntervalMs", Json.MAPPER.readTree(text));
+            PepException err = assertThrows(PepException.class,
+                    () -> PepConfig.fromJson(section, "https://sts.example", "app"), text);
+            assertTrue(err.detail().contains("pollIntervalMs"), err.detail());
+        }
+        ObjectNode section = Json.object();
+        section.put("name", "pep-1");
+        section.put("assertionKey", "/k.pem");
+        section.set("pollIntervalMs", Json.MAPPER.readTree("15000"));
+        assertEquals(15_000L, PepConfig.fromJson(section, "https://sts.example", "app").pollIntervalMs);
+    }
+
+    @Test
     void theConfigurationInForceCannotBeChangedAfterCreate() throws Exception {
         PepConfig given = new PepConfig("pep-copy", Mode.LOCAL, Keys.keyFile("config-copy"), "https://sts.example", "app");
         given.supportedObligations.add("urn:example:log");

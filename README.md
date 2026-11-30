@@ -39,7 +39,27 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 
 ## Configuration
 
-`PepConfig.fromJson` reads a library's `pep` section. Members and defaults match the Rust package: `name` and `assertionKey` are required, `mode` defaults to `local`, `clientId` defaults to `sts-remote-pep`, `pollIntervalMs` 15000, `fallbackPollMs` 300000, `heartbeatIntervalMs` 30000, `decisionRecords` true, `permitCacheMs` 0, `signals` false, `timeoutMs` 10000. An unknown member is refused.
+`PepConfig.fromJson` reads a library's `pep` section. An unknown member is refused, and so is a number that is not a JSON integer (`15000.0` included).
+
+| Member | Default | |
+|---|---|---|
+| `name` | (required) | The PEP's service account: 1 to 128 characters of `[A-Za-z0-9._-]`. |
+| `mode` | `local` | `local` (pull the bound application's policies and decide in process) or `central` (ask the service for every decision). This package always includes the engine. |
+| `assertionKey` | (required) | The path of the PEP's private key, in PEM. |
+| `clientId` | `sts-remote-pep` | |
+| `pdpUrl` | the library's issuer | The service, with `/realm/<id>`. An http(s) URL with no query. |
+| `application` | the library's client | The application the PEP is bound to. |
+| `pollIntervalMs` | 15000 | `local` without a signal stream. 1000 to 86400000. |
+| `fallbackPollMs` | 300000 | `local` with one. 1000 to 86400000. |
+| `heartbeatIntervalMs` | 30000 | 1000 to 86400000. |
+| `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
+| `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `signals` | false | The host hands over `pep-policies-changed` events. |
+| `supportedObligations` | [] | Obligation types the application discharges. |
+| `tlsCa` | | PEM trust anchors for the service, added to the platform's. Text that is not a certificate is refused at `Pep.create`. |
+| `timeoutMs` | 10000 | 100 to 86400000. |
+
+The `User-Agent` and the version sent on registration are `iya-pep-java/` and the contents of `VERSION`.
 
 ## Tests
 

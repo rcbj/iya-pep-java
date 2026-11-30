@@ -207,6 +207,41 @@ class CentralTest {
     }
 
     @Test
+    void thePermitCacheKeyIgnoresTheOrderOfProperties() throws Exception {
+        try (Stub stub = Stub.start()) {
+            PepConfig configuration = config(stub, "cache-order");
+            configuration.permitCacheMs = 30_000;
+            Pep pep = Pep.create(configuration);
+            try {
+                Access first = read42();
+                first.resourceProperties.put("owner", Json.text("alice"));
+                first.resourceProperties.put("labels", Json.MAPPER.readTree("{\"a\":1,\"b\":[2,{\"y\":1,\"x\":2}]}"));
+                first.context.put("ip", Json.text("192.0.2.1"));
+                first.context.put("time", Json.text("noon"));
+                Access second = read42();
+                second.resourceProperties.put("labels", Json.MAPPER.readTree("{\"b\":[2,{\"x\":2,\"y\":1}],\"a\":1}"));
+                second.resourceProperties.put("owner", Json.text("alice"));
+                second.context.put("time", Json.text("noon"));
+                second.context.put("ip", Json.text("192.0.2.1"));
+                assertTrue(pep.decide(alice(), first).isPermit());
+                assertTrue(pep.decide(alice(), second).isPermit());
+                assertEquals(1, stub.count("/access/v1/evaluation"));
+                assertEquals(1, pep.status().permitCacheHits);
+                // An array's order is meaningful: another order is another key.
+                Access third = read42();
+                third.resourceProperties.put("owner", Json.text("alice"));
+                third.resourceProperties.put("labels", Json.MAPPER.readTree("{\"a\":1,\"b\":[{\"y\":1,\"x\":2},2]}"));
+                third.context.put("ip", Json.text("192.0.2.1"));
+                third.context.put("time", Json.text("noon"));
+                assertTrue(pep.decide(alice(), third).isPermit());
+                assertEquals(2, stub.count("/access/v1/evaluation"));
+            } finally {
+                pep.close();
+            }
+        }
+    }
+
+    @Test
     void thePermitCacheIsShortAndClearedByTheEvent() throws Exception {
         try (Stub stub = Stub.start()) {
             PepConfig configuration = config(stub, "cache");

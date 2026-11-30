@@ -57,6 +57,20 @@
     </dependency>
   </dependencies>
   <build>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <!-- VERSION is the one source of the package's version: the
+           User-Agent and the version sent on registration read it. -->
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>VERSION</include>
+        </includes>
+        <targetPath>com/iyasec/pep</targetPath>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>

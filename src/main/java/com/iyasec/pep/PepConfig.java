@@ -261,24 +261,16 @@ public final class PepConfig {
         if (value == null || value.isNull()) {
             return fallback;
         }
-        if (!value.isNumber()) {
+        // A JSON integer only, as Rust's as_u64(): 15000.0 is a float there
+        // and refused, so it is refused here too.
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) {
             throw new PepException("config", "pep." + key + " must be a non-negative integer");
         }
-        if (value.isIntegralNumber()) {
-            if (!value.canConvertToLong()) {
-                throw new PepException("config", "pep." + key + " must be a non-negative integer");
-            }
-            long n = value.longValue();
-            if (n < 0) {
-                throw new PepException("config", "pep." + key + " must be a non-negative integer");
-            }
-            return n;
-        }
-        double d = value.doubleValue();
-        if (!Double.isFinite(d) || d < 0 || d > Long.MAX_VALUE || d != Math.rint(d)) {
+        long n = value.longValue();
+        if (n < 0) {
             throw new PepException("config", "pep." + key + " must be a non-negative integer");
         }
-        return (long) d;
+        return n;
     }
 
     private static boolean flag(JsonNode section, String key, boolean fallback) throws PepException {
