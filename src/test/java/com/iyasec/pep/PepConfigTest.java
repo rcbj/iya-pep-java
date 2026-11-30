@@ -3,9 +3,11 @@
 package com.iyasec.pep;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.iyasec.pep.support.Keys;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,6 +39,31 @@ class PepConfigTest {
         assertThrows(PepException.class, () -> read(extra("application", "")));
         PepConfig bare = read(Json.object());
         assertEquals("", bare.realm());
+    }
+
+    @Test
+    void theConfigurationInForceCannotBeChangedAfterCreate() throws Exception {
+        PepConfig given = new PepConfig("pep-copy", Mode.LOCAL, Keys.keyFile("config-copy"), "https://sts.example", "app");
+        given.supportedObligations.add("urn:example:log");
+        try (Pep pep = Pep.create(given)) {
+            // The caller's object, changed after validation.
+            given.mode = Mode.CENTRAL;
+            given.permitCacheMs = 60_000;
+            given.name = "bad name";
+            given.supportedObligations.add("urn:example:other");
+            PepConfig held = pep.config();
+            assertEquals(Mode.LOCAL, held.mode);
+            assertEquals(0, held.permitCacheMs);
+            assertEquals("pep-copy", held.name);
+            assertEquals(java.util.List.of("urn:example:log"), held.supportedObligations);
+            assertEquals(Mode.LOCAL, pep.status().mode);
+            // What config() hands out is a copy too.
+            held.mode = Mode.CENTRAL;
+            held.supportedObligations.clear();
+            assertNotSame(held, pep.config());
+            assertEquals(Mode.LOCAL, pep.config().mode);
+            assertEquals(java.util.List.of("urn:example:log"), pep.config().supportedObligations);
+        }
     }
 
     private static PepConfig read(ObjectNode extra) throws PepException {

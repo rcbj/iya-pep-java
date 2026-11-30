@@ -85,14 +85,20 @@ public final class Pep implements AutoCloseable {
         if (config == null) {
             throw new PepException("config", "pep must be an object");
         }
-        config.validate();
-        HttpClient client = HttpClient.create(config.tlsCa, Duration.ofMillis(config.timeoutMs));
-        return new Pep(config, Credential.create(config, client));
+        // The PEP keeps its own copy, validated: the caller's object can be
+        // changed afterwards without changing the mode, the Permit cache or
+        // anything else the PEP runs with.
+        PepConfig own = config.copy();
+        own.validate();
+        HttpClient client = HttpClient.create(own.tlsCa, Duration.ofMillis(own.timeoutMs));
+        return new Pep(own, Credential.create(own, client));
     }
 
-    /** The configuration in force. */
+    /**
+     * The configuration in force, as a copy: changing it changes nothing here.
+     */
     public PepConfig config() {
-        return config;
+        return config.copy();
     }
 
     /** The PEP key's RFC 7638 thumbprint. */

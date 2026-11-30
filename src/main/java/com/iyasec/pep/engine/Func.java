@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.pep.engine;
 
-import java.util.regex.Pattern;
+import com.google.re2j.Pattern;
 
 /** A standard function, resolved once at compile time. */
 final class Func {
