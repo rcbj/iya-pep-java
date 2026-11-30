@@ -30,6 +30,13 @@ public final class Stub implements AutoCloseable {
     private final List<Seen> seen = new ArrayList<>();
     private final HttpServer server;
     private final ExecutorService executor;
+    /**
+     * Runs on the request's own thread once its answer is decided and before
+     * it is sent, outside the script's lock: a test holds an answer here, so a
+     * change to the script afterwards does not change it. Only a pooled stub
+     * answers other requests meanwhile.
+     */
+    public volatile java.util.function.Consumer<Seen> beforeSend;
     private int tokens;
     private boolean nonceAsked;
 
@@ -40,13 +47,25 @@ public final class Stub implements AutoCloseable {
     }
 
     public static Stub start() {
+        return start(false);
+    }
+
+    /** A stub that answers requests concurrently, one thread each, for the concurrency tests. */
+    public static Stub startPooled() {
+        return start(true);
+    }
+
+    private static Stub start(boolean pooled) {
         try {
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+            java.util.concurrent.ThreadFactory factory = runnable -> {
                 Thread thread = new Thread(runnable, "iya-pep-stub");
                 thread.setDaemon(true);
                 return thread;
-            });
+            };
+            ExecutorService executor = pooled
+                    ? Executors.newCachedThreadPool(factory)
+                    : Executors.newSingleThreadExecutor(factory);
             server.setExecutor(executor);
             int port = server.getAddress().getPort();
             Stub stub = new Stub("http://127.0.0.1:" + port + "/realm/" + REALM, server, executor);
@@ -125,6 +144,10 @@ public final class Stub implements AutoCloseable {
                 reply = script.answer(base, one, granted, asked);
                 tokens = granted[0];
                 nonceAsked = asked[0];
+            }
+            java.util.function.Consumer<Seen> hook = beforeSend;
+            if (hook != null) {
+                hook.accept(one);
             }
             byte[] out = reply.body.getBytes(StandardCharsets.UTF_8);
             for (String[] header : reply.headers) {

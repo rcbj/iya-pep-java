@@ -21,6 +21,8 @@ public final class Script {
     public final ArrayDeque<Scripted> evaluations = new ArrayDeque<>();
     public int evaluationStatus = 200;
     public JsonNode evaluationBody = Json.MAPPER.createObjectNode().put("decision", true);
+    /** When set, and nothing is scripted, the evaluation answer is this function of the request body. */
+    public java.util.function.Function<JsonNode, JsonNode> evaluator;
     /** The heartbeat's status and {@code current}. */
     public int heartbeatStatus = 200;
     public boolean heartbeatCurrent = true;
@@ -169,6 +171,9 @@ public final class Script {
             Scripted scripted = evaluations.pollFirst();
             int status = scripted == null ? evaluationStatus : scripted.status;
             JsonNode value = scripted == null ? evaluationBody : scripted.body;
+            if (scripted == null && evaluator != null) {
+                value = evaluator.apply(request.json());
+            }
             Reply reply = json(status, value);
             if (scripted != null) {
                 reply.headers.addAll(scripted.headers);

@@ -16,7 +16,6 @@ import com.iyasec.pep.records.Records;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,8 +60,24 @@ public final class Pep implements AutoCloseable {
     private final Object streamLock = new Object();
     private EventStream eventStream;
     private final Wake wake = new Wake();
+    // Guards permits and permitsGeneration. The generation moves on every
+    // clear; a decision asked of the service is cached only if the generation
+    // it read before asking is still current, so a Permit asked for before a
+    // policy change (or a failed call) cannot land in the cache after it.
+    // The cache is an LRU of at most permitCacheMaxEntries: a LinkedHashMap
+    // in access order, so a hit moves its entry to most recently used and an
+    // insert over the cap drops the least recently used, both O(1).
     private final Object permitsLock = new Object();
-    private final Map<String, CachedPermit> permits = new HashMap<>();
+    private final PermitCache permits;
+    private long permitsGeneration;
+    private long permitsSwept;
+    // Held for the whole of a pull, from reading what is held to installing
+    // what came back, so two pulls (the worker's and pullNow()) install in the
+    // order they ran and a slower pull cannot put an older answer over a newer one.
+    private final Object pullLock = new Object();
+    // Held across start() and stop() as a whole, so a start cannot slip in
+    // between a stop clearing the worker and the old worker seeing the stop.
+    private final Object lifecycleLock = new Object();
     private final Object rootsLock = new Object();
     private String catalogueToken = "";
     private Set<String> subjectRoots = new HashSet<>();
@@ -78,6 +93,8 @@ public final class Pep implements AutoCloseable {
         this.credential = credential;
         this.records = new Records(SigningKey.randomId());
         this.eventStream = config.signals ? EventStream.DOWN : EventStream.NONE;
+        this.permits = new PermitCache(config.permitCacheMaxEntries);
+        this.permitsSwept = System.nanoTime();
     }
 
     /** Checks the configuration and reads the key. Sends nothing. */
@@ -121,6 +138,12 @@ public final class Pep implements AutoCloseable {
      * run before this returns. An unreachable service is retried in the background.
      */
     public void start() throws PepException {
+        synchronized (lifecycleLock) {
+            startLocked();
+        }
+    }
+
+    private void startLocked() throws PepException {
         synchronized (workerLock) {
             if (worker != null) {
                 return;
@@ -146,6 +169,12 @@ public final class Pep implements AutoCloseable {
 
     /** Stops the background work and waits for it. Queued records are sent once more first. */
     public void stop() {
+        synchronized (lifecycleLock) {
+            stopLocked();
+        }
+    }
+
+    private void stopLocked() {
         Thread thread;
         synchronized (workerLock) {
             thread = worker;
@@ -213,9 +242,7 @@ public final class Pep implements AutoCloseable {
         synchronized (timingLock) {
             timing.lastEvent = System.nanoTime();
         }
-        synchronized (permitsLock) {
-            permits.clear();
-        }
+        clearPermits();
         synchronized (wake) {
             wake.pull = true;
             wake.notifyAll();
@@ -408,6 +435,7 @@ public final class Pep implements AutoCloseable {
                 nextRecords = now + RECORDS_NS;
                 shipRecords();
             }
+            sweepPermits();
             synchronized (timingLock) {
                 timing.nextPull = nextPull;
                 timing.nextHeartbeat = nextHeartbeat;
@@ -485,9 +513,14 @@ public final class Pep implements AutoCloseable {
     private void serviceFailed() {
         if (config.mode == Mode.CENTRAL && config.permitCacheMs > 0) {
             serviceFailing.set(true);
-            synchronized (permitsLock) {
-                permits.clear();
-            }
+            clearPermits();
+        }
+    }
+
+    private void clearPermits() {
+        synchronized (permitsLock) {
+            permits.clear();
+            permitsGeneration++;
         }
     }
 
@@ -537,6 +570,12 @@ public final class Pep implements AutoCloseable {
     }
 
     private boolean pullResult() throws PepException {
+        synchronized (pullLock) {
+            return pullResultLocked();
+        }
+    }
+
+    private boolean pullResultLocked() throws PepException {
         if (config.mode == Mode.LOCAL) {
             Local.Held current;
             synchronized (heldLock) {
@@ -606,6 +645,10 @@ public final class Pep implements AutoCloseable {
     }
 
     private Decision decideCentral(Subject subject, Access access) {
+        long generation;
+        synchronized (permitsLock) {
+            generation = permitsGeneration;
+        }
         Set<String> roots;
         synchronized (rootsLock) {
             roots = subjectRoots;
@@ -691,10 +734,36 @@ public final class Pep implements AutoCloseable {
         }
         if (cacheFor > 0 && decision.isPermit()) {
             synchronized (permitsLock) {
-                permits.put(cacheKey, new CachedPermit(System.nanoTime(), decision.copy()));
+                // A clear since this request began means the Permit may
+                // answer a policy that is no longer in force: not cached.
+                if (generation == permitsGeneration && !serviceFailing.get()) {
+                    long now = System.nanoTime();
+                    // At most once per lifetime, an insert first drops every
+                    // expired Permit; the worker's tick does the same.
+                    if (now - permitsSwept >= cacheFor * 1_000_000L) {
+                        sweepPermitsLocked(now);
+                    }
+                    permits.put(cacheKey, new CachedPermit(now, decision.copy()));
+                }
             }
         }
         return decision;
+    }
+
+    /** Drops every expired Permit. */
+    void sweepPermits() {
+        if (config.permitCacheMs <= 0) {
+            return;
+        }
+        synchronized (permitsLock) {
+            sweepPermitsLocked(System.nanoTime());
+        }
+    }
+
+    private void sweepPermitsLocked(long now) {
+        long ttl = config.permitCacheMs * 1_000_000L;
+        permits.values().removeIf(cached -> now - cached.at >= ttl);
+        permitsSwept = now;
     }
 
     private Decision decideLocal(Subject subject, Access access) {
@@ -825,6 +894,22 @@ public final class Pep implements AutoCloseable {
     private static final class Wake {
         boolean pull;
         boolean stop;
+    }
+
+    /** A LinkedHashMap in access order, capped: the least recently used entry goes first. */
+    private static final class PermitCache extends LinkedHashMap<String, CachedPermit> {
+        private static final long serialVersionUID = 1L;
+        private final long cap;
+
+        PermitCache(long cap) {
+            super(16, 0.75f, true);
+            this.cap = cap;
+        }
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedPermit> eldest) {
+            return size() > cap;
+        }
     }
 
     private static final class CachedPermit {
