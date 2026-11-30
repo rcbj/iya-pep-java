@@ -143,7 +143,7 @@ final class Functions {
                 && first instanceof Expr.Literal literal) {
             List<Value> values = literal.bag.values;
             if (values.size() == 1 && values.get(0) instanceof Value.Str source) {
-                java.util.regex.Pattern compiled = XsdRegex.compile(source.text());
+                com.google.re2j.Pattern compiled = XsdRegex.compile(source.text());
                 if (compiled == null) {
                     return func.withPattern(Func.PatternKind.INVALID, null);
                 }
@@ -461,7 +461,7 @@ final class Functions {
                     case READY -> XsdRegex.matches(func.pattern, subject);
                     case INVALID -> throw Indet.processing("the regular expression is refused or invalid");
                     case DYNAMIC -> {
-                        java.util.regex.Pattern compiled = XsdRegex.compile(source);
+                        com.google.re2j.Pattern compiled = XsdRegex.compile(source);
                         if (compiled == null) {
                             throw Indet.processing("the regular expression is refused or invalid");
                         }

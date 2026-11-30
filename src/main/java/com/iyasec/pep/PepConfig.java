@@ -85,6 +85,27 @@ public final class PepConfig {
     }
 
     /**
+     * A deep copy. {@link Pep#create} keeps one, and {@link Pep#config}
+     * hands one out, so a host cannot change the configuration in force.
+     *
+     * @return a new configuration with the same values
+     */
+    public PepConfig copy() {
+        PepConfig copy = new PepConfig(name, mode, assertionKey, pdpUrl, application);
+        copy.clientId = clientId;
+        copy.pollIntervalMs = pollIntervalMs;
+        copy.fallbackPollMs = fallbackPollMs;
+        copy.heartbeatIntervalMs = heartbeatIntervalMs;
+        copy.decisionRecords = decisionRecords;
+        copy.permitCacheMs = permitCacheMs;
+        copy.signals = signals;
+        copy.supportedObligations = supportedObligations == null ? new ArrayList<>() : new ArrayList<>(supportedObligations);
+        copy.tlsCa = tlsCa;
+        copy.timeoutMs = timeoutMs;
+        return copy;
+    }
+
+    /**
      * Reads a {@code pep} JSON section. {@code pdpUrl} and {@code application}
      * may be absent when the library supplies them. A missing {@code mode}
      * is {@code local}. An unknown member is refused.
