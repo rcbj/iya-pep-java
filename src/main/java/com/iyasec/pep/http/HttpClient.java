@@ -34,8 +34,10 @@ import java.util.List;
 public final class HttpClient {
     /** The most a response body may be. */
     public static final int MAX_BODY = 8 * 1024 * 1024;
+    /** The package's version, read from {@code VERSION} at the repository root. */
+    public static final String VERSION = packageVersion();
     /** {@code User-Agent} on every request. */
-    public static final String USER_AGENT = "iya-pep-java/0.1.0";
+    public static final String USER_AGENT = "iya-pep-java/" + VERSION;
 
     private final java.net.http.HttpClient client;
     private final Duration timeout;
@@ -171,6 +173,23 @@ public final class HttpClient {
      * platform default, so null is returned and the client keeps it.
      * A repeated certificate is added once.
      */
+    /**
+     * The build copies {@code VERSION} into the jar beside this package's
+     * classes. A version is never a reason not to run: without the file it
+     * is {@code unknown}.
+     */
+    private static String packageVersion() {
+        try (InputStream in = HttpClient.class.getResourceAsStream("/com/iyasec/pep/VERSION")) {
+            if (in == null) {
+                return "unknown";
+            }
+            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+            return text.isEmpty() ? "unknown" : text;
+        } catch (java.io.IOException e) {
+            return "unknown";
+        }
+    }
+
     private static SSLContext trust(String ca) throws PepException {
         if (ca == null || ca.trim().isEmpty()) {
             return null;

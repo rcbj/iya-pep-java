@@ -46,6 +46,34 @@ public final class Json {
         return value != null && value.isTextual() ? value.asText() : "";
     }
 
+    /**
+     * The node's JSON text with every object's members in key order, at
+     * every depth; arrays keep their order. Two values that differ only in
+     * the order of their members have the same text.
+     *
+     * @param node any JSON value
+     * @return its canonical text
+     */
+    public static String canonical(JsonNode node) {
+        return sorted(node).toString();
+    }
+
+    private static JsonNode sorted(JsonNode node) {
+        if (node instanceof ObjectNode object) {
+            java.util.TreeMap<String, JsonNode> members = new java.util.TreeMap<>();
+            object.fields().forEachRemaining(field -> members.put(field.getKey(), sorted(field.getValue())));
+            ObjectNode out = object();
+            members.forEach(out::set);
+            return out;
+        }
+        if (node instanceof ArrayNode array) {
+            ArrayNode out = array();
+            array.forEach(item -> out.add(sorted(item)));
+            return out;
+        }
+        return node;
+    }
+
     public static ObjectNode objectCopy(JsonNode node) {
         if (node instanceof ObjectNode object) {
             return object.deepCopy();
