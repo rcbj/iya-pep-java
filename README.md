@@ -30,6 +30,15 @@ pep.onPolicyEvent(eventPayload);
 - **`decide` never fails, and every failure is a 403.** No policy held yet, a service that cannot be reached or answers badly, an engine fault, or a failure while deciding is `Unavailable`, never a Permit. `Decision.httpStatus()` is 403 for it as for a Deny (200 only for a Permit).
 - **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
 - **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
+- **A cached Permit does not outlive a policy change.** A `pep-policies-changed` event or a failed call drops the cache, and a Permit asked for before the drop is not cached when it arrives after it. The cache is a least-recently-used cache of at most `permitCacheMaxEntries` Permits; an expired Permit is dropped when read, and by a sweep on the worker's tick and at most once per `permitCacheMs` on an insert.
+
+## Thread safety
+
+- **One `Pep` per bound application, shared by every request thread.** `decide`, `onPolicyEvent`, `setEventStream`, `pullNow`, `reloadKey`, `status`, `start`, `stop` and `close` may be called from any thread at once.
+- **Pulls run one at a time**, the worker's and `pullNow()`'s alike, so a slower pull never installs an older policy or catalogue over a newer one. `pullNow()` waits for a pull already running.
+- **`start` and `stop` are serialised**: whatever order they race in, at most one worker runs, and after `stop` returns none does.
+- **Not shared:** a `PepConfig` is copied by `create`, so the caller's object may be changed or reused afterwards; `Subject`, `Access` and a returned `Decision` are plain values owned by the thread that made them, and are not to be changed while another thread reads them.
+- The `ConcurrencyTest` suite drives each of these from many threads at once.
 
 ## The PEP's credential
 
@@ -54,6 +63,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | 30000 | 1000 to 86400000. |
 | `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `permitCacheMaxEntries` | 10000 | `central`: the most Permits cached, 1 to 1000000. A hit makes a Permit the most recently used; a full cache drops the least recently used. |
 | `signals` | false | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | [] | Obligation types the application discharges. |
 | `tlsCa` | | PEM trust anchors for the service, added to the platform's. Text that is not a certificate is refused at `Pep.create`. |

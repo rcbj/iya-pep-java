@@ -25,11 +25,15 @@ public final class PepConfig {
     public static final long DEFAULT_TIMEOUT_MS = 10_000L;
     /** The longest a cached Permit may live ({@code central}). */
     public static final long MAX_PERMIT_CACHE_MS = 60_000L;
+    /** The most Permits the cache holds, unless configured. */
+    public static final long DEFAULT_PERMIT_CACHE_MAX_ENTRIES = 10_000L;
+    /** The largest {@code permitCacheMaxEntries} accepted. */
+    public static final long MAX_PERMIT_CACHE_MAX_ENTRIES = 1_000_000L;
 
     private static final Set<String> KNOWN = Set.of(
             "name", "mode", "assertionKey", "clientId", "pdpUrl", "application",
             "pollIntervalMs", "fallbackPollMs", "heartbeatIntervalMs", "decisionRecords",
-            "permitCacheMs", "signals", "supportedObligations", "tlsCa", "timeoutMs");
+            "permitCacheMs", "permitCacheMaxEntries", "signals", "supportedObligations", "tlsCa", "timeoutMs");
 
     /** The PEP's name: its service-account username, and {@code iss} and {@code sub}. */
     public String name;
@@ -51,6 +55,11 @@ public final class PepConfig {
      * (subject, action, resource). 0, the default, is off.
      */
     public long permitCacheMs;
+    /**
+     * {@code central}: the most Permits the cache holds, 1 to 1000000. A
+     * full cache drops the least recently used Permit for a new one.
+     */
+    public long permitCacheMaxEntries;
     /**
      * The host has a signal stream and hands over {@code pep-policies-changed}
      * events. Without one, {@code local} polls at {@code pollIntervalMs}.
@@ -78,6 +87,7 @@ public final class PepConfig {
         this.heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS;
         this.decisionRecords = true;
         this.permitCacheMs = 0;
+        this.permitCacheMaxEntries = DEFAULT_PERMIT_CACHE_MAX_ENTRIES;
         this.signals = false;
         this.supportedObligations = new ArrayList<>();
         this.tlsCa = "";
@@ -98,6 +108,7 @@ public final class PepConfig {
         copy.heartbeatIntervalMs = heartbeatIntervalMs;
         copy.decisionRecords = decisionRecords;
         copy.permitCacheMs = permitCacheMs;
+        copy.permitCacheMaxEntries = permitCacheMaxEntries;
         copy.signals = signals;
         copy.supportedObligations = supportedObligations == null ? new ArrayList<>() : new ArrayList<>(supportedObligations);
         copy.tlsCa = tlsCa;
@@ -136,6 +147,7 @@ public final class PepConfig {
         config.heartbeatIntervalMs = number(section, "heartbeatIntervalMs", DEFAULT_HEARTBEAT_INTERVAL_MS);
         config.decisionRecords = flag(section, "decisionRecords", true);
         config.permitCacheMs = number(section, "permitCacheMs", 0);
+        config.permitCacheMaxEntries = number(section, "permitCacheMaxEntries", DEFAULT_PERMIT_CACHE_MAX_ENTRIES);
         config.signals = flag(section, "signals", false);
         config.supportedObligations = obligations;
         config.tlsCa = text(section, "tlsCa", "");
@@ -170,6 +182,9 @@ public final class PepConfig {
         checkInterval("timeoutMs", timeoutMs, 100);
         if (permitCacheMs > MAX_PERMIT_CACHE_MS) {
             throw new PepException("config", "pep.permitCacheMs must be at most " + MAX_PERMIT_CACHE_MS);
+        }
+        if (permitCacheMaxEntries < 1 || permitCacheMaxEntries > MAX_PERMIT_CACHE_MAX_ENTRIES) {
+            throw new PepException("config", "pep.permitCacheMaxEntries must be 1 to " + MAX_PERMIT_CACHE_MAX_ENTRIES);
         }
         if (permitCacheMs > 0 && mode == Mode.LOCAL) {
             throw new PepException("config", "pep.permitCacheMs is for central mode; a local PEP decides in process");
