@@ -42,6 +42,9 @@ public final class Pep implements AutoCloseable {
     public static final String POLICIES_CHANGED_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed";
 
     private static final String VERSION = HttpClient.USER_AGENT;
+    // The JDK's own logging facade: it adds no dependency, and a host routes
+    // it to its logger of choice (System.LoggerFinder).
+    private static final System.Logger LOG = System.getLogger("com.iyasec.pep");
     private static final long RECORDS_NS = 5_000_000_000L;
     private static final long KEY_CHECK_NS = 30_000_000_000L;
     private static final long TICK_NS = 1_000_000_000L;
@@ -619,6 +622,9 @@ public final class Pep implements AutoCloseable {
                 // this install are one step: the set is installed only over
                 // the very set it was compared with. pullLock makes that
                 // always so; the check keeps it so if anything else installs.
+                // The count of agreeing answers that went back is part of
+                // what is held, so it is counted, and a lower floor adopted,
+                // in this same step.
                 synchronized (heldLock) {
                     if (held == current) {
                         held = fresh.held;
@@ -626,6 +632,16 @@ public final class Pep implements AutoCloseable {
                         return Pulled.UNCHANGED;
                     }
                 }
+            }
+            // Once per state change, not on every poll: when answers start
+            // going back to a given revision and token, and when a lower
+            // floor is adopted.
+            if (fresh.regressionStarted != null) {
+                LOG.log(System.Logger.Level.WARNING, "iya-pep " + config.name + ": " + fresh.regressionStarted
+                        + "; kept until " + Local.REGRESSION_AGREEMENTS + " answers in a row agree");
+            }
+            if (fresh.adopted != null) {
+                LOG.log(System.Logger.Level.WARNING, "iya-pep " + config.name + ": " + fresh.adopted);
             }
             return fresh.changed ? Pulled.CHANGED : Pulled.UNCHANGED;
         }

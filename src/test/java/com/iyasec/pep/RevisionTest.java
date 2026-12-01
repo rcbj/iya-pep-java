@@ -30,6 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * older than the one it holds, keeps the highest revision of each document,
  * learns a higher revision from a {@code 304}, reports it on the heartbeat,
  * and keeps working by sync token alone against a service that sends none.
+ * When the service's revision really goes down (a restore, a memory store
+ * restarted), three agreeing answers in a row are taken as the new floor.
  */
 class RevisionTest {
     private static final String ACTION = "urn:oasis:names:tc:xacml:3.0:attribute-category:action";
@@ -128,6 +130,139 @@ class RevisionTest {
                 pep.pullNow();
                 assertEquals("p5", pep.status().syncToken);
                 assertTrue(pep.decide(alice(), on("read")).isPermit());
+            } finally {
+                pep.close();
+            }
+        }
+    }
+
+    /**
+     * A restore from backup (or a memory store restarted) takes the service's
+     * revision DOWN with its policies. One such answer is refused, as a node
+     * a moment behind would be; after three in a row that agree on the
+     * revision and the token, the PEP takes the service's set and revision.
+     */
+    @Test
+    void aRestoredLowerRevisionIsAdoptedAfterThreeAgreeingAnswers() throws Exception {
+        try (Stub stub = stub()) {
+            Pep pep = Pep.create(config(stub, "rev-restore"));
+            try {
+                reply(stub, set("p9", 9L, true, 9L));
+                pep.pullNow();
+                for (int answer = 1; answer < 3; answer++) {
+                    reply(stub, set("r3", 3L, false, 3L));
+                    pep.pullNow();
+                    assertEquals("p9", pep.status().syncToken, "answer " + answer);
+                    assertEquals(9L, pep.status().policyRevision, "answer " + answer);
+                    assertTrue(pep.decide(alice(), on("read")).isPermit(), "answer " + answer);
+                }
+                reply(stub, set("r3", 3L, false, 3L));
+                pep.pullNow();
+                Status status = pep.status();
+                assertEquals("r3", status.syncToken);
+                assertEquals(3L, status.policyRevision);
+                assertFalse(pep.decide(alice(), on("read")).isPermit(), "the restored set is not enforced");
+                assertEquals(2, status.policySetsRefused);
+                assertEquals(0, status.pullFailures);
+                assertEquals("", status.lastError);
+                // The document revisions were replaced, not max()-merged: the
+                // service's next change, at 4, installs at once.
+                reply(stub, set("r4", 4L, true, 4L));
+                pep.pullNow();
+                assertEquals("r4", pep.status().syncToken);
+                assertEquals(4L, pep.status().policyRevision);
+                assertTrue(pep.decide(alice(), on("read")).isPermit());
+                assertEquals(2, pep.status().policySetsRefused);
+            } finally {
+                pep.close();
+            }
+        }
+    }
+
+    /** The same, when only the documents carry revisions. */
+    @Test
+    void aRestoredDocumentRevisionIsAdoptedAfterThreeAgreeingAnswers() throws Exception {
+        try (Stub stub = stub()) {
+            Pep pep = Pep.create(config(stub, "rev-restore-doc"));
+            try {
+                reply(stub, set("p9", null, true, 9L));
+                pep.pullNow();
+                for (int answer = 1; answer <= 3; answer++) {
+                    assertEquals("p9", pep.status().syncToken, "answer " + answer);
+                    reply(stub, set("r3", null, false, 3L));
+                    pep.pullNow();
+                }
+                assertEquals("r3", pep.status().syncToken);
+                assertFalse(pep.decide(alice(), on("read")).isPermit());
+                assertEquals(2, pep.status().policySetsRefused);
+            } finally {
+                pep.close();
+            }
+        }
+    }
+
+    /**
+     * The race guard holds: a stale answer between newer ones, or stale
+     * answers that do not agree with each other, never add up to three.
+     */
+    @Test
+    void staleAnswersThatDoNotAgreeInARowAreStillRefused() throws Exception {
+        try (Stub stub = stub()) {
+            Pep pep = Pep.create(config(stub, "rev-stale"));
+            try {
+                reply(stub, set("p9", 9L, true, 9L));
+                pep.pullNow();
+                for (int round = 0; round < 3; round++) {
+                    reply(stub, set("p8", 8L, false, 8L));
+                    pep.pullNow();
+                    reply(stub, new Script.PolicyReply(304, "p9", 9L, null, null));
+                    pep.pullNow();
+                }
+                reply(stub, set("p8", 8L, false, 8L));
+                pep.pullNow();
+                reply(stub, set("p8-other", 8L, false, 8L));
+                pep.pullNow();
+                reply(stub, set("p8", 8L, false, 8L));
+                pep.pullNow();
+                reply(stub, set("p7", 7L, false, 7L));
+                pep.pullNow();
+                Status status = pep.status();
+                assertEquals("p9", status.syncToken);
+                assertEquals(9L, status.policyRevision);
+                assertTrue(pep.decide(alice(), on("read")).isPermit());
+                assertEquals(7, status.policySetsRefused);
+            } finally {
+                pep.close();
+            }
+        }
+    }
+
+    /** A restore that changed no policy: the 304's lower revision is taken after three, and not before. */
+    @Test
+    void a304WithALowerPolicyRevisionLowersItOnlyAfterThreeAgreeingAnswers() throws Exception {
+        try (Stub stub = stub()) {
+            Pep pep = Pep.create(config(stub, "rev-304-restore"));
+            try {
+                reply(stub, set("p9", 9L, true, 9L));
+                pep.pullNow();
+                for (int answer = 1; answer < 3; answer++) {
+                    reply(stub, new Script.PolicyReply(304, "p9", 4L, null, null));
+                    pep.pullNow();
+                    assertEquals(9L, pep.status().policyRevision, "answer " + answer);
+                }
+                reply(stub, new Script.PolicyReply(304, "p9", 4L, null, null));
+                pep.pullNow();
+                assertEquals(4L, pep.status().policyRevision);
+                assertEquals("p9", pep.status().syncToken);
+                assertTrue(pep.decide(alice(), on("read")).isPermit());
+                // The service's next change is newer than the new floor, and
+                // the document held above it does not refuse it.
+                reply(stub, set("p5", 5L, false, 5L));
+                pep.pullNow();
+                assertEquals("p5", pep.status().syncToken);
+                assertEquals(5L, pep.status().policyRevision);
+                assertFalse(pep.decide(alice(), on("read")).isPermit());
+                assertEquals(0, pep.status().policySetsRefused);
             } finally {
                 pep.close();
             }
