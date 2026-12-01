@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * {@code local} mode: the bound application's policies, pulled and compiled,
@@ -71,6 +72,13 @@ public final class Local {
         public final Long revision;
         /** The revision of each document held, by its repository name; a document the service sent none for is absent. */
         public final Map<String, Long> documentRevisions;
+        /**
+         * The run of consecutive answers that went back to a lower revision
+         * and agreed with each other, or null when the last answer did not
+         * go back. Part of what is held, so it is counted and acted on in
+         * the same compare-and-install step as the set itself.
+         */
+        public final Regression regression;
 
         public Held(Policies policies, Catalogue catalogue, String policyToken, String catalogueToken,
                     List<Designator> subjectDesignators) {
@@ -79,6 +87,13 @@ public final class Local {
 
         public Held(Policies policies, Catalogue catalogue, String policyToken, String catalogueToken,
                     List<Designator> subjectDesignators, Long revision, Map<String, Long> documentRevisions) {
+            this(policies, catalogue, policyToken, catalogueToken, subjectDesignators, revision, documentRevisions,
+                    null);
+        }
+
+        public Held(Policies policies, Catalogue catalogue, String policyToken, String catalogueToken,
+                    List<Designator> subjectDesignators, Long revision, Map<String, Long> documentRevisions,
+                    Regression regression) {
             this.policies = policies;
             this.catalogue = catalogue;
             this.policyToken = policyToken;
@@ -86,8 +101,41 @@ public final class Local {
             this.subjectDesignators = subjectDesignators;
             this.revision = revision;
             this.documentRevisions = Map.copyOf(documentRevisions);
+            this.regression = regression;
+        }
+
+    }
+
+    /**
+     * Consecutive answers that went back: the lower top-level revision they
+     * carried (null when only a document went back and the answer had none),
+     * the sync token they carried, and how many agreed in a row.
+     */
+    public static final class Regression {
+        public final Long revision;
+        public final String token;
+        public final int count;
+
+        Regression(Long revision, String token, int count) {
+            this.revision = revision;
+            this.token = token;
+            this.count = count;
+        }
+
+        boolean agrees(Long otherRevision, String otherToken) {
+            return Objects.equals(revision, otherRevision) && Objects.equals(token, otherToken);
         }
     }
+
+    /**
+     * How many answers in a row must agree on the same lower revision and the
+     * same sync token before the PEP believes the service really went back (a
+     * restore from backup, or a memory store restarted) and adopts it. Two
+     * pulls racing, or a node a moment behind, give at most one stale answer
+     * between newer ones, and any answer that does not agree starts the count
+     * again; three agreeing answers in a row are the service itself.
+     */
+    public static final int REGRESSION_AGREEMENTS = 3;
 
     /**
      * What one pull did. {@code held} is null when nothing held changes: both
@@ -106,17 +154,36 @@ public final class Local {
         public final Long retryAfterMs;
         /** Why the pulled policy set was not installed (older than the one held), or null. */
         public final String refused;
+        /**
+         * Why the answer went back to a lower revision and was not taken (a
+         * set refused, or a {@code 304} whose {@code Policy-Revision} is
+         * lower), set only on the FIRST answer of an agreeing run, so it is
+         * reported once per state change rather than on every poll; or null.
+         */
+        public final String regressionStarted;
+        /**
+         * What was adopted after {@link #REGRESSION_AGREEMENTS} agreeing
+         * answers said the service went back, or null.
+         */
+        public final String adopted;
 
         public Pull(boolean changed, Held held) {
-            this(changed, held, false, null, null);
+            this(changed, held, false, null, null, null, null);
         }
 
         Pull(boolean changed, Held held, boolean deferred, Long retryAfterMs, String refused) {
+            this(changed, held, deferred, retryAfterMs, refused, null, null);
+        }
+
+        Pull(boolean changed, Held held, boolean deferred, Long retryAfterMs, String refused,
+             String regressionStarted, String adopted) {
             this.changed = changed;
             this.held = held;
             this.deferred = deferred;
             this.retryAfterMs = retryAfterMs;
             this.refused = refused;
+            this.regressionStarted = regressionStarted;
+            this.adopted = adopted;
         }
     }
 
@@ -145,24 +212,71 @@ public final class Local {
      * {@code Policy-Revision} on a {@code 304} raises the held revision and
      * never lowers it. A service that sends no revision is followed by its
      * sync token alone, as before.
+     *
+     * <p>The revision going DOWN (rcbj/iya-sts #2385): a restore from backup
+     * rolls the service's counter back with its policies, and a memory store
+     * numbers from 1 again after a restart. Two escapes, so that neither
+     * leaves the PEP on the old policies (or "not current") until it restarts:
+     * <ul>
+     * <li>A FULL pull, one sent with no sync token (the first pull), is
+     * authoritative: it installs what the service sends, whatever its
+     * revision, and the service's revisions replace the ones held.</li>
+     * <li>After {@link #REGRESSION_AGREEMENTS} answers in a row that go back
+     * to the SAME lower revision under the SAME sync token, that revision
+     * becomes the floor: the set is installed and its document revisions
+     * replace the ones held, or, for a {@code 304}, the held revision is
+     * lowered to the header's. Any other answer starts the count again.</li>
+     * </ul>
      */
     public static Pull pull(Credential credential, String base, String name, Held held) throws PepException {
         String policiesUrl = base + "/xacml/pep/policies?scope=bound-application&pep=" + form(name);
         String catalogueUrl = base + "/xacml/pep/authzen-catalogue";
+        String sentToken = held == null ? null : held.policyToken;
+        // Sent with no sync token: the service answers with everything it
+        // holds, and that answer is authoritative.
+        boolean full = sentToken == null || sentToken.isEmpty();
         Answer policiesAnswer = credential.call(Audience.PEP, "GET", policiesUrl, "application/json",
-                etag(held == null ? null : held.policyToken), null);
+                etag(sentToken), null);
         Long heldRevision = held == null ? null : held.revision;
+        Regression heldRegression = held == null ? null : held.regression;
         List<PolicyDocument> policyRows = null;
         String policyToken = null;
         Long setRevision = null;
         Map<String, Long> rowRevisions = new HashMap<>();
         String refused = null;
+        // What this answer says about going back: null when it did not, else
+        // the run it extends or starts.
+        Regression regression = null;
+        String regressionStarted = null;
+        String adopted = null;
+        // Whether the held revision and document revisions are REPLACED by
+        // this answer's (a full pull, or a lower floor adopted) rather than
+        // only ever raised.
+        boolean replace = full;
         if (policiesAnswer.status == 503 && "temporarily_unavailable".equals(errorOf(policiesAnswer))) {
             // A change is still being numbered on another node. Not a failure:
             // keep what is held and ask again soon.
             return new Pull(false, null, true, retryAfterMs(policiesAnswer.retryAfter), null);
         } else if (policiesAnswer.status == 304 && held != null) {
             setRevision = revisionOf(policiesAnswer.policyRevision);
+            if (heldRevision != null && setRevision != null && setRevision < heldRevision) {
+                // The same set, at a lower revision: what a restore that
+                // changed no policy looks like. Lowered only once it agrees.
+                regression = extend(heldRegression, setRevision, held.policyToken);
+                String why = "the service answered 304 at revision " + setRevision + ", lower than revision "
+                        + heldRevision + " held";
+                if (regression.count >= REGRESSION_AGREEMENTS) {
+                    adopted = why + "; " + regression.count + " answers in a row agree, so revision "
+                            + setRevision + " is the new floor";
+                    regression = null;
+                    replace = true;
+                } else {
+                    if (regression.count == 1) {
+                        regressionStarted = why;
+                    }
+                    setRevision = null;
+                }
+            }
         } else if (policiesAnswer.status == 200) {
             JsonNode json = policiesAnswer.json();
             if (json == null) {
@@ -180,11 +294,13 @@ public final class Local {
                     rowRevisions.put(documentKey(row), revision);
                 }
             }
-            if (held != null) {
+            if (held != null && !full) {
                 if (heldRevision != null && setRevision != null && setRevision < heldRevision) {
                     refused = "the pulled set is at revision " + setRevision + ", older than revision "
                             + heldRevision + " held";
                 } else {
+                    // Run whenever the answer carries document revisions,
+                    // with or without a top-level one.
                     for (Map.Entry<String, Long> row : rowRevisions.entrySet()) {
                         Long kept = held.documentRevisions.get(row.getKey());
                         if (kept != null && row.getValue() < kept) {
@@ -195,8 +311,20 @@ public final class Local {
                     }
                 }
                 if (refused != null) {
-                    policyRows = null;
-                    setRevision = null;
+                    regression = extend(heldRegression, setRevision, policyToken);
+                    if (regression.count >= REGRESSION_AGREEMENTS) {
+                        adopted = refused + "; " + regression.count + " answers in a row agree, so the set is"
+                                + " installed and revision " + setRevision + " is the new floor";
+                        refused = null;
+                        regression = null;
+                        replace = true;
+                    } else {
+                        if (regression.count == 1) {
+                            regressionStarted = refused;
+                        }
+                        policyRows = null;
+                        setRevision = null;
+                    }
                 }
             }
         } else {
@@ -224,19 +352,39 @@ public final class Local {
             throw refusal("the catalogue pull", catalogueAnswer);
         }
 
-        // The held revision only ever rises: the higher of what is held and
-        // what this answer carried (a 304's header, or an installed set's).
+        // The held revision only ever rises (the higher of what is held and
+        // what this answer carried: a 304's header, or an installed set's),
+        // except when this answer replaces it: a full pull, or a floor
+        // adopted after agreeing answers.
         Long keptRevision = heldRevision;
-        if (setRevision != null && (keptRevision == null || setRevision > keptRevision)) {
+        if (replace && setRevision != null) {
+            keptRevision = setRevision;
+        } else if (setRevision != null && (keptRevision == null || setRevision > keptRevision)) {
             keptRevision = setRevision;
         }
-        boolean revisionRaised = keptRevision != null && !keptRevision.equals(heldRevision);
-        if (policyRows == null && catalogue == null) {
-            if (revisionRaised) {
-                return new Pull(false, new Held(held.policies, held.catalogue, held.policyToken, held.catalogueToken,
-                        held.subjectDesignators, keptRevision, held.documentRevisions), false, null, refused);
+        boolean revisionMoved = !Objects.equals(keptRevision, heldRevision);
+        boolean regressionMoved = held != null && !sameRun(heldRegression, regression);
+        Map<String, Long> heldDocuments = held == null ? Map.of() : held.documentRevisions;
+        if (policyRows == null && replace && keptRevision != null) {
+            // A 304 floor: the set is unchanged, but no document can be at a
+            // revision above the repository's, so a copy held above the new
+            // floor is forgotten rather than allowed to refuse the service's
+            // next set.
+            Map<String, Long> lowered = new HashMap<>();
+            for (Map.Entry<String, Long> entry : heldDocuments.entrySet()) {
+                if (entry.getValue() <= keptRevision) {
+                    lowered.put(entry.getKey(), entry.getValue());
+                }
             }
-            return new Pull(false, null, false, null, refused);
+            heldDocuments = lowered;
+        }
+        if (policyRows == null && catalogue == null) {
+            if (revisionMoved || regressionMoved) {
+                return new Pull(false, new Held(held.policies, held.catalogue, held.policyToken, held.catalogueToken,
+                        held.subjectDesignators, keptRevision, heldDocuments, regression), false, null, refused,
+                        regressionStarted, adopted);
+            }
+            return new Pull(false, null, false, null, refused, regressionStarted, adopted);
         }
         Policies compiled;
         String keptPolicyToken;
@@ -252,7 +400,7 @@ public final class Local {
         } else {
             compiled = held.policies;
             keptPolicyToken = held.policyToken;
-            keptDocuments = held.documentRevisions;
+            keptDocuments = heldDocuments;
         }
         Catalogue keptCatalogue;
         String keptCatalogueToken;
@@ -264,7 +412,23 @@ public final class Local {
             keptCatalogueToken = held.catalogueToken;
         }
         return new Pull(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken,
-                compiled.designators(Names.ACCESS_SUBJECT), keptRevision, keptDocuments), false, null, refused);
+                compiled.designators(Names.ACCESS_SUBJECT), keptRevision, keptDocuments, regression), false, null,
+                refused, regressionStarted, adopted);
+    }
+
+    /** The run of going-back answers this one extends, if it agrees with the last, or starts. */
+    private static Regression extend(Regression run, Long revision, String token) {
+        if (run != null && run.agrees(revision, token)) {
+            return new Regression(revision, token, run.count + 1);
+        }
+        return new Regression(revision, token, 1);
+    }
+
+    private static boolean sameRun(Regression a, Regression b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        return a.agrees(b.revision, b.token) && a.count == b.count;
     }
 
     /** Decides one evaluation body in process. */
