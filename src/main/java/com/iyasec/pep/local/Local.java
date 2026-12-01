@@ -64,25 +64,59 @@ public final class Local {
         public final String policyToken;
         public final String catalogueToken;
         public final List<Designator> subjectDesignators;
+        /**
+         * The highest repository revision installed or told on a {@code 304},
+         * or null while the service has sent none (an older service).
+         */
+        public final Long revision;
+        /** The revision of each document held, by its repository name; a document the service sent none for is absent. */
+        public final Map<String, Long> documentRevisions;
 
         public Held(Policies policies, Catalogue catalogue, String policyToken, String catalogueToken,
                     List<Designator> subjectDesignators) {
+            this(policies, catalogue, policyToken, catalogueToken, subjectDesignators, null, Map.of());
+        }
+
+        public Held(Policies policies, Catalogue catalogue, String policyToken, String catalogueToken,
+                    List<Designator> subjectDesignators, Long revision, Map<String, Long> documentRevisions) {
             this.policies = policies;
             this.catalogue = catalogue;
             this.policyToken = policyToken;
             this.catalogueToken = catalogueToken;
             this.subjectDesignators = subjectDesignators;
+            this.revision = revision;
+            this.documentRevisions = Map.copyOf(documentRevisions);
         }
     }
 
-    /** What one pull did. {@code held} is null when both answers were {@code 304}. */
+    /**
+     * What one pull did. {@code held} is null when nothing held changes: both
+     * answers {@code 304} with no higher revision, a set refused as older with
+     * an unchanged catalogue, or a deferral.
+     */
     public static final class Pull {
         public final boolean changed;
         public final Held held;
+        /**
+         * The service answered {@code 503 temporarily_unavailable}: a revision
+         * is still being assigned. Nothing was installed, and this is not a failure.
+         */
+        public final boolean deferred;
+        /** With {@code deferred}: the {@code Retry-After}, in milliseconds, or null when there was none to read. */
+        public final Long retryAfterMs;
+        /** Why the pulled policy set was not installed (older than the one held), or null. */
+        public final String refused;
 
         public Pull(boolean changed, Held held) {
+            this(changed, held, false, null, null);
+        }
+
+        Pull(boolean changed, Held held, boolean deferred, Long retryAfterMs, String refused) {
             this.changed = changed;
             this.held = held;
+            this.deferred = deferred;
+            this.retryAfterMs = retryAfterMs;
+            this.refused = refused;
         }
     }
 
@@ -100,16 +134,35 @@ public final class Local {
     /**
      * Pulls the policies and the catalogue, and compiles. {@code held} is what
      * is held now, whose tokens are sent and whose parts are kept on {@code 304}.
+     *
+     * <p>Revisions (iya-sts #2352): a set whose top-level {@code revision} is
+     * lower than the one held, or that would take any document back to a
+     * lower revision, is not installed; the held set is kept and the
+     * catalogue is still taken. An equal revision under another sync token
+     * IS installed: the service moves the token without a new revision for a
+     * change that decides nothing (a description, an orphan mark), and
+     * refusing it would leave the PEP on a token that is never current. A
+     * {@code Policy-Revision} on a {@code 304} raises the held revision and
+     * never lowers it. A service that sends no revision is followed by its
+     * sync token alone, as before.
      */
     public static Pull pull(Credential credential, String base, String name, Held held) throws PepException {
         String policiesUrl = base + "/xacml/pep/policies?scope=bound-application&pep=" + form(name);
         String catalogueUrl = base + "/xacml/pep/authzen-catalogue";
         Answer policiesAnswer = credential.call(Audience.PEP, "GET", policiesUrl, "application/json",
                 etag(held == null ? null : held.policyToken), null);
+        Long heldRevision = held == null ? null : held.revision;
         List<PolicyDocument> policyRows = null;
         String policyToken = null;
-        if (policiesAnswer.status == 304 && held != null) {
-            policyRows = null;
+        Long setRevision = null;
+        Map<String, Long> rowRevisions = new HashMap<>();
+        String refused = null;
+        if (policiesAnswer.status == 503 && "temporarily_unavailable".equals(errorOf(policiesAnswer))) {
+            // A change is still being numbered on another node. Not a failure:
+            // keep what is held and ask again soon.
+            return new Pull(false, null, true, retryAfterMs(policiesAnswer.retryAfter), null);
+        } else if (policiesAnswer.status == 304 && held != null) {
+            setRevision = revisionOf(policiesAnswer.policyRevision);
         } else if (policiesAnswer.status == 200) {
             JsonNode json = policiesAnswer.json();
             if (json == null) {
@@ -117,6 +170,35 @@ public final class Local {
             }
             policyToken = json.path("syncToken").isTextual() ? json.get("syncToken").asText() : unquote(policiesAnswer.etag);
             policyRows = rows(json);
+            setRevision = revisionOf(json.get("revision"));
+            if (setRevision == null) {
+                setRevision = revisionOf(policiesAnswer.policyRevision);
+            }
+            for (JsonNode row : json.get("policies")) {
+                Long revision = revisionOf(row.get("revision"));
+                if (revision != null) {
+                    rowRevisions.put(documentKey(row), revision);
+                }
+            }
+            if (held != null) {
+                if (heldRevision != null && setRevision != null && setRevision < heldRevision) {
+                    refused = "the pulled set is at revision " + setRevision + ", older than revision "
+                            + heldRevision + " held";
+                } else {
+                    for (Map.Entry<String, Long> row : rowRevisions.entrySet()) {
+                        Long kept = held.documentRevisions.get(row.getKey());
+                        if (kept != null && row.getValue() < kept) {
+                            refused = "the pulled set has policy " + row.getKey() + " at revision "
+                                    + row.getValue() + ", older than revision " + kept + " held";
+                            break;
+                        }
+                    }
+                }
+                if (refused != null) {
+                    policyRows = null;
+                    setRevision = null;
+                }
+            }
         } else {
             throw refusal("the policy pull", policiesAnswer);
         }
@@ -142,11 +224,23 @@ public final class Local {
             throw refusal("the catalogue pull", catalogueAnswer);
         }
 
+        // The held revision only ever rises: the higher of what is held and
+        // what this answer carried (a 304's header, or an installed set's).
+        Long keptRevision = heldRevision;
+        if (setRevision != null && (keptRevision == null || setRevision > keptRevision)) {
+            keptRevision = setRevision;
+        }
+        boolean revisionRaised = keptRevision != null && !keptRevision.equals(heldRevision);
         if (policyRows == null && catalogue == null) {
-            return new Pull(false, null);
+            if (revisionRaised) {
+                return new Pull(false, new Held(held.policies, held.catalogue, held.policyToken, held.catalogueToken,
+                        held.subjectDesignators, keptRevision, held.documentRevisions), false, null, refused);
+            }
+            return new Pull(false, null, false, null, refused);
         }
         Policies compiled;
         String keptPolicyToken;
+        Map<String, Long> keptDocuments;
         if (policyRows != null) {
             try {
                 compiled = Policies.compile(policyRows);
@@ -154,9 +248,11 @@ public final class Local {
                 throw new PepException("policy", "the pulled set does not compile: " + e.getMessage());
             }
             keptPolicyToken = policyToken;
+            keptDocuments = rowRevisions;
         } else {
             compiled = held.policies;
             keptPolicyToken = held.policyToken;
+            keptDocuments = held.documentRevisions;
         }
         Catalogue keptCatalogue;
         String keptCatalogueToken;
@@ -168,7 +264,7 @@ public final class Local {
             keptCatalogueToken = held.catalogueToken;
         }
         return new Pull(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken,
-                compiled.designators(Names.ACCESS_SUBJECT)));
+                compiled.designators(Names.ACCESS_SUBJECT), keptRevision, keptDocuments), false, null, refused);
     }
 
     /** Decides one evaluation body in process. */
@@ -363,6 +459,58 @@ public final class Local {
             throw new PepException("policy", message);
         }
         return rows;
+    }
+
+    private static String errorOf(Answer answer) {
+        JsonNode json = answer.json();
+        return json != null && json.path("error").isTextual() ? json.get("error").asText() : "";
+    }
+
+    /** A revision: a non-negative JSON integer, or null when there is none to read. */
+    private static Long revisionOf(JsonNode value) {
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) {
+            return null;
+        }
+        return value.longValue();
+    }
+
+    /** A {@code Policy-Revision} header: decimal digits only, or null. */
+    private static Long revisionOf(String header) {
+        String text = header == null ? "" : header.trim();
+        if (text.isEmpty() || text.length() > 18) {
+            return null;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) < '0' || text.charAt(i) > '9') {
+                return null;
+            }
+        }
+        return Long.parseLong(text);
+    }
+
+    /** {@code Retry-After} in milliseconds: delay-seconds or an HTTP-date; null when it is neither. */
+    private static Long retryAfterMs(String header) {
+        String text = header == null ? "" : header.trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        Long seconds = revisionOf(text);
+        if (seconds != null) {
+            return seconds > Long.MAX_VALUE / 1000 ? Long.MAX_VALUE : seconds * 1000;
+        }
+        try {
+            Instant at = java.time.ZonedDateTime.parse(text, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant();
+            return Math.max(0, at.toEpochMilli() - System.currentTimeMillis());
+        } catch (java.time.format.DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    /** A policy row's repository name, which its revision belongs to; its policyId if it has none. */
+    private static String documentKey(JsonNode row) {
+        String name = text(row, "name");
+        return name.isEmpty() ? text(row, "policyId") : name;
     }
 
     private static PepException refusal(String what, Answer answer) {

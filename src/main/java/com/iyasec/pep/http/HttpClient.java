@@ -99,6 +99,8 @@ public final class HttpClient {
             answer.contentType = first(response, "content-type");
             answer.dpopNonce = first(response, "dpop-nonce");
             answer.etag = first(response, "etag");
+            answer.policyRevision = first(response, "policy-revision");
+            answer.retryAfter = first(response, "retry-after");
             answer.wwwAuthenticate = String.join(", ", response.headers().allValues("www-authenticate"));
             try (InputStream in = response.body()) {
                 byte[] buf = in.readNBytes(MAX_BODY + 1);

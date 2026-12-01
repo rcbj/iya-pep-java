@@ -16,6 +16,10 @@ public final class Answer {
     public String wwwAuthenticate = "";
     /** {@code ETag}, or empty. */
     public String etag = "";
+    /** {@code Policy-Revision}, or empty. */
+    public String policyRevision = "";
+    /** {@code Retry-After}, or empty. */
+    public String retryAfter = "";
 
     public JsonNode json() {
         return Json.parse(body);
