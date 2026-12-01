@@ -610,12 +610,9 @@ public final class Pep implements AutoCloseable {
                 return Pulled.DEFERRED;
             }
             if (fresh.refused != null) {
+                // Not an error: an older answer (another node a moment
+                // behind) is discarded and the held set kept.
                 counters.policySetsRefused.incrementAndGet();
-                if (fresh.sameRevisionOtherToken) {
-                    // Kept until a set is installed, so it is reported once
-                    // however many polls bring the same answer.
-                    note("revision", fresh.refused + "; the held set is kept");
-                }
             }
             if (fresh.held != null) {
                 // The revision compare (in Local.pull, against current) and
@@ -628,9 +625,6 @@ public final class Pep implements AutoCloseable {
                     } else {
                         return Pulled.UNCHANGED;
                     }
-                }
-                if (fresh.changed && fresh.refused == null) {
-                    note("revision", "");
                 }
             }
             return fresh.changed ? Pulled.CHANGED : Pulled.UNCHANGED;

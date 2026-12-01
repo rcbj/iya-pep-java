@@ -79,8 +79,8 @@ public final class Status {
     public long pullsDeferred;
     /**
      * {@code local}: pulled policy sets not installed because they were older
-     * than the one held (a lower revision, the same revision under another
-     * sync token, or a document at a lower revision).
+     * than the one held (a lower revision, or a document at a lower
+     * revision).
      */
     public long policySetsRefused;
     public long heartbeats;

@@ -106,21 +106,17 @@ public final class Local {
         public final Long retryAfterMs;
         /** Why the pulled policy set was not installed (older than the one held), or null. */
         public final String refused;
-        /** Whether the refusal was a set at the revision held under another sync token. */
-        public final boolean sameRevisionOtherToken;
 
         public Pull(boolean changed, Held held) {
-            this(changed, held, false, null, null, false);
+            this(changed, held, false, null, null);
         }
 
-        Pull(boolean changed, Held held, boolean deferred, Long retryAfterMs, String refused,
-             boolean sameRevisionOtherToken) {
+        Pull(boolean changed, Held held, boolean deferred, Long retryAfterMs, String refused) {
             this.changed = changed;
             this.held = held;
             this.deferred = deferred;
             this.retryAfterMs = retryAfterMs;
             this.refused = refused;
-            this.sameRevisionOtherToken = sameRevisionOtherToken;
         }
     }
 
@@ -140,9 +136,12 @@ public final class Local {
      * is held now, whose tokens are sent and whose parts are kept on {@code 304}.
      *
      * <p>Revisions (iya-sts #2352): a set whose top-level {@code revision} is
-     * lower than the one held, or equal to it under another sync token, or
-     * that would take any document back to a lower revision, is not
-     * installed; the held set is kept and the catalogue is still taken. A
+     * lower than the one held, or that would take any document back to a
+     * lower revision, is not installed; the held set is kept and the
+     * catalogue is still taken. An equal revision under another sync token
+     * IS installed: the service moves the token without a new revision for a
+     * change that decides nothing (a description, an orphan mark), and
+     * refusing it would leave the PEP on a token that is never current. A
      * {@code Policy-Revision} on a {@code 304} raises the held revision and
      * never lowers it. A service that sends no revision is followed by its
      * sync token alone, as before.
@@ -158,11 +157,10 @@ public final class Local {
         Long setRevision = null;
         Map<String, Long> rowRevisions = new HashMap<>();
         String refused = null;
-        boolean sameRevisionOtherToken = false;
         if (policiesAnswer.status == 503 && "temporarily_unavailable".equals(errorOf(policiesAnswer))) {
             // A change is still being numbered on another node. Not a failure:
             // keep what is held and ask again soon.
-            return new Pull(false, null, true, retryAfterMs(policiesAnswer.retryAfter), null, false);
+            return new Pull(false, null, true, retryAfterMs(policiesAnswer.retryAfter), null);
         } else if (policiesAnswer.status == 304 && held != null) {
             setRevision = revisionOf(policiesAnswer.policyRevision);
         } else if (policiesAnswer.status == 200) {
@@ -186,11 +184,6 @@ public final class Local {
                 if (heldRevision != null && setRevision != null && setRevision < heldRevision) {
                     refused = "the pulled set is at revision " + setRevision + ", older than revision "
                             + heldRevision + " held";
-                } else if (heldRevision != null && setRevision != null && setRevision.equals(heldRevision)
-                        && !policyToken.equals(held.policyToken)) {
-                    refused = "the pulled set is at revision " + setRevision
-                            + ", the revision held, under another sync token";
-                    sameRevisionOtherToken = true;
                 } else {
                     for (Map.Entry<String, Long> row : rowRevisions.entrySet()) {
                         Long kept = held.documentRevisions.get(row.getKey());
@@ -241,10 +234,9 @@ public final class Local {
         if (policyRows == null && catalogue == null) {
             if (revisionRaised) {
                 return new Pull(false, new Held(held.policies, held.catalogue, held.policyToken, held.catalogueToken,
-                        held.subjectDesignators, keptRevision, held.documentRevisions), false, null, refused,
-                        sameRevisionOtherToken);
+                        held.subjectDesignators, keptRevision, held.documentRevisions), false, null, refused);
             }
-            return new Pull(false, null, false, null, refused, sameRevisionOtherToken);
+            return new Pull(false, null, false, null, refused);
         }
         Policies compiled;
         String keptPolicyToken;
@@ -272,8 +264,7 @@ public final class Local {
             keptCatalogueToken = held.catalogueToken;
         }
         return new Pull(true, new Held(compiled, keptCatalogue, keptPolicyToken, keptCatalogueToken,
-                compiled.designators(Names.ACCESS_SUBJECT), keptRevision, keptDocuments), false, null, refused,
-                sameRevisionOtherToken);
+                compiled.designators(Names.ACCESS_SUBJECT), keptRevision, keptDocuments), false, null, refused);
     }
 
     /** Decides one evaluation body in process. */

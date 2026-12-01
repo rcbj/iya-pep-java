@@ -57,28 +57,31 @@ class RevisionTest {
     }
 
     @Test
-    void theSameRevisionUnderAnotherTokenIsRefusedAndReportedOnce() throws Exception {
+    void theSameRevisionUnderANewTokenIsInstalledAndTheTokenAdopted() throws Exception {
         try (Stub stub = stub()) {
             Pep pep = Pep.create(config(stub, "rev-same"));
             try {
                 reply(stub, set("p5", 5L, true, 5L));
                 pep.pullNow();
-                reply(stub, set("p5-other", 5L, false, 5L));
-                reply(stub, set("p5-other", 5L, false, 5L));
-                pep.pullNow();
+                // The service moves the token without a new revision for a
+                // change that decides nothing (a description, an orphan mark).
+                reply(stub, set("p5-described", 5L, true, 5L));
                 pep.pullNow();
                 Status status = pep.status();
-                assertEquals("p5", status.syncToken);
+                assertEquals("p5-described", status.syncToken);
                 assertEquals(5L, status.policyRevision);
-                assertTrue(pep.decide(alice(), on("read")).isPermit());
-                assertEquals(2, status.policySetsRefused);
-                assertTrue(status.lastError.contains("revision 5"), status.lastError);
-                assertEquals(status.lastError.indexOf("another sync token"), status.lastError.lastIndexOf("another sync token"));
-                // A newer set is installed, and the report goes with the refusal.
-                reply(stub, set("p6", 6L, false, 6L));
+                assertEquals(0, status.policySetsRefused);
+                assertEquals("", status.lastError);
+                // The next poll sends the adopted token and is answered 304.
+                synchronized (stub.script) {
+                    stub.script.policyToken = "p5-described";
+                    stub.script.policyRevision = 5L;
+                }
                 pep.pullNow();
-                assertEquals("p6", pep.status().syncToken);
-                assertEquals("", pep.status().lastError);
+                List<com.iyasec.pep.support.Seen> pulls = stub.seen("/xacml/pep/policies");
+                assertEquals("\"p5-described\"", pulls.get(pulls.size() - 1).header("If-None-Match"));
+                assertEquals("p5-described", pep.status().syncToken);
+                assertTrue(pep.decide(alice(), on("read")).isPermit());
             } finally {
                 pep.close();
             }
