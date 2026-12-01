@@ -75,6 +75,10 @@ public final class Pep implements AutoCloseable {
     // what came back, so two pulls (the worker's and pullNow()) install in the
     // order they ran and a slower pull cannot put an older answer over a newer one.
     private final Object pullLock = new Object();
+    // When a pull was deferred by a 503 with Retry-After: the System.nanoTime()
+    // of the retry, which the worker takes if it is sooner than its next poll.
+    // Zero when none is asked for.
+    private final AtomicLong retryAt = new AtomicLong();
     // Held across start() and stop() as a whole, so a start cannot slip in
     // between a stop clearing the worker and the old worker seeing the stop.
     private final Object lifecycleLock = new Object();
@@ -275,6 +279,7 @@ public final class Pep implements AutoCloseable {
         boolean holdsPolicy = current != null;
         int policyCount = current == null ? 0 : current.policies.size();
         String syncToken = current == null ? "" : current.policyToken;
+        Long policyRevision = current == null ? null : current.revision;
         String catalogue;
         int catalogueProperties;
         if (current != null) {
@@ -303,6 +308,7 @@ public final class Pep implements AutoCloseable {
         status.holdsPolicy = holdsPolicy;
         status.policyCount = policyCount;
         status.syncToken = syncToken;
+        status.policyRevision = policyRevision;
         status.decisions = decisions;
         status.allowed = counters.allowed.get();
         status.refused = counters.refused.get();
@@ -333,6 +339,8 @@ public final class Pep implements AutoCloseable {
         status.pulls = counters.pulls.get();
         status.pullsChanged = counters.pullsChanged.get();
         status.pullFailures = counters.pullFailures.get();
+        status.pullsDeferred = counters.pullsDeferred.get();
+        status.policySetsRefused = counters.policySetsRefused.get();
         status.heartbeats = counters.heartbeats.get();
         status.heartbeatFailures = counters.heartbeatFailures.get();
         status.registrations = counters.registrations.get();
@@ -421,6 +429,10 @@ public final class Pep implements AutoCloseable {
             long period = pollPeriodNs();
             if (nextPull > now + period) {
                 nextPull = now + period;
+            }
+            long retry = retryAt.getAndSet(0);
+            if (retry != 0 && retry - nextPull < 0) {
+                nextPull = retry;
             }
             boolean pullDue = pullAsked || now >= nextPull;
             if (now >= nextHeartbeat) {
@@ -532,6 +544,12 @@ public final class Pep implements AutoCloseable {
             if (held != null) {
                 body.put("syncToken", held.policyToken);
                 body.put("policyCount", held.policies.size());
+                if (held.revision != null) {
+                    // Only once the service has sent a revision: an older
+                    // service never sees the member, and stays current by
+                    // the sync token alone.
+                    body.put("policyRevision", held.revision.longValue());
+                }
             }
         }
         body.put("decisions", counters.decisions.get());
@@ -569,25 +587,53 @@ public final class Pep implements AutoCloseable {
         return false;
     }
 
-    private boolean pullResult() throws PepException {
+    private enum Pulled { CHANGED, UNCHANGED, DEFERRED }
+
+    private Pulled pullResult() throws PepException {
         synchronized (pullLock) {
             return pullResultLocked();
         }
     }
 
-    private boolean pullResultLocked() throws PepException {
+    private Pulled pullResultLocked() throws PepException {
         if (config.mode == Mode.LOCAL) {
             Local.Held current;
             synchronized (heldLock) {
                 current = held;
             }
             Local.Pull fresh = Local.pull(credential, config.base(), config.name, current);
-            if (fresh.held != null) {
-                synchronized (heldLock) {
-                    held = fresh.held;
+            if (fresh.deferred) {
+                long period = pollPeriodNs();
+                long delay = fresh.retryAfterMs == null ? period
+                        : Math.min(period, Math.max(TICK_NS, Math.min(fresh.retryAfterMs, period / 1_000_000L) * 1_000_000L));
+                retryAt.set(System.nanoTime() + delay);
+                return Pulled.DEFERRED;
+            }
+            if (fresh.refused != null) {
+                counters.policySetsRefused.incrementAndGet();
+                if (fresh.sameRevisionOtherToken) {
+                    // Kept until a set is installed, so it is reported once
+                    // however many polls bring the same answer.
+                    note("revision", fresh.refused + "; the held set is kept");
                 }
             }
-            return fresh.changed;
+            if (fresh.held != null) {
+                // The revision compare (in Local.pull, against current) and
+                // this install are one step: the set is installed only over
+                // the very set it was compared with. pullLock makes that
+                // always so; the check keeps it so if anything else installs.
+                synchronized (heldLock) {
+                    if (held == current) {
+                        held = fresh.held;
+                    } else {
+                        return Pulled.UNCHANGED;
+                    }
+                }
+                if (fresh.changed && fresh.refused == null) {
+                    note("revision", "");
+                }
+            }
+            return fresh.changed ? Pulled.CHANGED : Pulled.UNCHANGED;
         }
         String token;
         synchronized (rootsLock) {
@@ -600,12 +646,17 @@ public final class Pep implements AutoCloseable {
                 subjectRoots = fresh.roots;
             }
         }
-        return fresh != null;
+        return fresh != null ? Pulled.CHANGED : Pulled.UNCHANGED;
     }
 
     private boolean pullCounted() throws PepException {
         try {
-            boolean changed = pullResult();
+            Pulled pulled = pullResult();
+            if (pulled == Pulled.DEFERRED) {
+                counters.pullsDeferred.incrementAndGet();
+                return false;
+            }
+            boolean changed = pulled == Pulled.CHANGED;
             long now = System.nanoTime();
             counters.pulls.incrementAndGet();
             synchronized (timingLock) {
@@ -931,6 +982,8 @@ public final class Pep implements AutoCloseable {
         final AtomicLong pulls = new AtomicLong();
         final AtomicLong pullsChanged = new AtomicLong();
         final AtomicLong pullFailures = new AtomicLong();
+        final AtomicLong pullsDeferred = new AtomicLong();
+        final AtomicLong policySetsRefused = new AtomicLong();
         final AtomicLong heartbeats = new AtomicLong();
         final AtomicLong heartbeatFailures = new AtomicLong();
         final AtomicLong registrations = new AtomicLong();

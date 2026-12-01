@@ -9,7 +9,19 @@ It is the shared PEP for the Java authentication libraries: [`oidc-caep-risc`](h
 - **`central`:** every decision is an AuthZEN evaluation (`POST /access/v1/evaluation`) at iya-sts. An optional Permit cache (`permitCacheMs`, at most 60 s) is off by default.
 - **`local`:** a lightweight XACML 3.0 engine decides in process. It holds only the bound application's policies (`GET /xacml/pep/policies?scope=bound-application`) and the realm's AuthZEN catalogue. It refreshes them when a `pep-policies-changed` Shared Signals event arrives, at `fallbackPollMs` (5 minutes) otherwise, or at `pollIntervalMs` (15 s) when the host has no signal stream.
 
-Both modes take the same AuthZEN-shaped request and give the same answer. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
+Both modes take the same AuthZEN-shaped request and give the same answer.
+
+### Policy revisions (`local`)
+
+iya-sts gives every change to a realm's policy repository a revision: a whole number it assigns, one higher than any before it ([iya-sts #2352](https://github.com/rcbj/iya-sts/issues/2352)). `GET /xacml/pep/policies` carries the repository's revision at the top and each policy's on its row, and the `Policy-Revision` header carries the top-level one on the 200 and on the 304.
+
+- **An older set is never installed.** A set whose revision is lower than the one held, or equal to it under another sync token, or that would take any policy back to a lower revision than the copy held, is discarded and the held set kept. It is not an error: `Status.policySetsRefused` counts it, and the equal-revision case is reported once in `lastError` until a newer set is installed. The catalogue in the same pull is still taken.
+- **A `304` raises the held revision** when its `Policy-Revision` is higher, and never lowers it.
+- **The heartbeat reports it** as `policyRevision`, so the service counts the PEP current only while it holds both the current sync token and the current revision.
+- **`503 temporarily_unavailable`** (a change still being numbered on another node) keeps the held set and pulls again after `Retry-After`, at least a second and never later than the next poll. `Status.pullsDeferred` counts it; it is not a pull failure.
+- **A service that sends no revisions** is followed by its sync token alone, exactly as before, and the heartbeat carries no `policyRevision`.
+- `Status.policyRevision` is the highest revision held, or null when none is.
+- **`central` mode pulls no policies**, so none of this applies to it: the service decides with its own current set. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
 
 ## Use
 
@@ -36,6 +48,7 @@ pep.onPolicyEvent(eventPayload);
 
 - **One `Pep` per bound application, shared by every request thread.** `decide`, `onPolicyEvent`, `setEventStream`, `pullNow`, `reloadKey`, `status`, `start`, `stop` and `close` may be called from any thread at once.
 - **Pulls run one at a time**, the worker's and `pullNow()`'s alike, so a slower pull never installs an older policy or catalogue over a newer one. `pullNow()` waits for a pull already running.
+- **The revision compare and the install are one step**, under the pull lock and against the very set compared with, so two pulls finishing in either order (a poll and a `pep-policies-changed` refresh) always end on the higher revision.
 - **`start` and `stop` are serialised**: whatever order they race in, at most one worker runs, and after `stop` returns none does.
 - **Not shared:** a `PepConfig` is copied by `create`, so the caller's object may be changed or reused afterwards; `Subject`, `Access` and a returned `Decision` are plain values owned by the thread that made them, and are not to be changed while another thread reads them.
 - The `ConcurrencyTest` suite drives each of these from many threads at once.
