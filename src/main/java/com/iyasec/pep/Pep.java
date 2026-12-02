@@ -16,7 +16,6 @@ import com.iyasec.pep.records.Records;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,6 +42,9 @@ public final class Pep implements AutoCloseable {
     public static final String POLICIES_CHANGED_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed";
 
     private static final String VERSION = HttpClient.USER_AGENT;
+    // The JDK's own logging facade: it adds no dependency, and a host routes
+    // it to its logger of choice (System.LoggerFinder).
+    private static final System.Logger LOG = System.getLogger("com.iyasec.pep");
     private static final long RECORDS_NS = 5_000_000_000L;
     private static final long KEY_CHECK_NS = 30_000_000_000L;
     private static final long TICK_NS = 1_000_000_000L;
@@ -61,8 +63,28 @@ public final class Pep implements AutoCloseable {
     private final Object streamLock = new Object();
     private EventStream eventStream;
     private final Wake wake = new Wake();
+    // Guards permits and permitsGeneration. The generation moves on every
+    // clear; a decision asked of the service is cached only if the generation
+    // it read before asking is still current, so a Permit asked for before a
+    // policy change (or a failed call) cannot land in the cache after it.
+    // The cache is an LRU of at most permitCacheMaxEntries: a LinkedHashMap
+    // in access order, so a hit moves its entry to most recently used and an
+    // insert over the cap drops the least recently used, both O(1).
     private final Object permitsLock = new Object();
-    private final Map<String, CachedPermit> permits = new HashMap<>();
+    private final PermitCache permits;
+    private long permitsGeneration;
+    private long permitsSwept;
+    // Held for the whole of a pull, from reading what is held to installing
+    // what came back, so two pulls (the worker's and pullNow()) install in the
+    // order they ran and a slower pull cannot put an older answer over a newer one.
+    private final Object pullLock = new Object();
+    // When a pull was deferred by a 503 with Retry-After: the System.nanoTime()
+    // of the retry, which the worker takes if it is sooner than its next poll.
+    // Zero when none is asked for.
+    private final AtomicLong retryAt = new AtomicLong();
+    // Held across start() and stop() as a whole, so a start cannot slip in
+    // between a stop clearing the worker and the old worker seeing the stop.
+    private final Object lifecycleLock = new Object();
     private final Object rootsLock = new Object();
     private String catalogueToken = "";
     private Set<String> subjectRoots = new HashSet<>();
@@ -78,6 +100,8 @@ public final class Pep implements AutoCloseable {
         this.credential = credential;
         this.records = new Records(SigningKey.randomId());
         this.eventStream = config.signals ? EventStream.DOWN : EventStream.NONE;
+        this.permits = new PermitCache(config.permitCacheMaxEntries);
+        this.permitsSwept = System.nanoTime();
     }
 
     /** Checks the configuration and reads the key. Sends nothing. */
@@ -85,14 +109,20 @@ public final class Pep implements AutoCloseable {
         if (config == null) {
             throw new PepException("config", "pep must be an object");
         }
-        config.validate();
-        HttpClient client = HttpClient.create(config.tlsCa, Duration.ofMillis(config.timeoutMs));
-        return new Pep(config, Credential.create(config, client));
+        // The PEP keeps its own copy, validated: the caller's object can be
+        // changed afterwards without changing the mode, the Permit cache or
+        // anything else the PEP runs with.
+        PepConfig own = config.copy();
+        own.validate();
+        HttpClient client = HttpClient.create(own.tlsCa, Duration.ofMillis(own.timeoutMs));
+        return new Pep(own, Credential.create(own, client));
     }
 
-    /** The configuration in force. */
+    /**
+     * The configuration in force, as a copy: changing it changes nothing here.
+     */
     public PepConfig config() {
-        return config;
+        return config.copy();
     }
 
     /** The PEP key's RFC 7638 thumbprint. */
@@ -115,6 +145,12 @@ public final class Pep implements AutoCloseable {
      * run before this returns. An unreachable service is retried in the background.
      */
     public void start() throws PepException {
+        synchronized (lifecycleLock) {
+            startLocked();
+        }
+    }
+
+    private void startLocked() throws PepException {
         synchronized (workerLock) {
             if (worker != null) {
                 return;
@@ -140,6 +176,12 @@ public final class Pep implements AutoCloseable {
 
     /** Stops the background work and waits for it. Queued records are sent once more first. */
     public void stop() {
+        synchronized (lifecycleLock) {
+            stopLocked();
+        }
+    }
+
+    private void stopLocked() {
         Thread thread;
         synchronized (workerLock) {
             thread = worker;
@@ -207,9 +249,7 @@ public final class Pep implements AutoCloseable {
         synchronized (timingLock) {
             timing.lastEvent = System.nanoTime();
         }
-        synchronized (permitsLock) {
-            permits.clear();
-        }
+        clearPermits();
         synchronized (wake) {
             wake.pull = true;
             wake.notifyAll();
@@ -242,6 +282,7 @@ public final class Pep implements AutoCloseable {
         boolean holdsPolicy = current != null;
         int policyCount = current == null ? 0 : current.policies.size();
         String syncToken = current == null ? "" : current.policyToken;
+        Long policyRevision = current == null ? null : current.revision;
         String catalogue;
         int catalogueProperties;
         if (current != null) {
@@ -270,6 +311,7 @@ public final class Pep implements AutoCloseable {
         status.holdsPolicy = holdsPolicy;
         status.policyCount = policyCount;
         status.syncToken = syncToken;
+        status.policyRevision = policyRevision;
         status.decisions = decisions;
         status.allowed = counters.allowed.get();
         status.refused = counters.refused.get();
@@ -300,6 +342,8 @@ public final class Pep implements AutoCloseable {
         status.pulls = counters.pulls.get();
         status.pullsChanged = counters.pullsChanged.get();
         status.pullFailures = counters.pullFailures.get();
+        status.pullsDeferred = counters.pullsDeferred.get();
+        status.policySetsRefused = counters.policySetsRefused.get();
         status.heartbeats = counters.heartbeats.get();
         status.heartbeatFailures = counters.heartbeatFailures.get();
         status.registrations = counters.registrations.get();
@@ -389,6 +433,10 @@ public final class Pep implements AutoCloseable {
             if (nextPull > now + period) {
                 nextPull = now + period;
             }
+            long retry = retryAt.getAndSet(0);
+            if (retry != 0 && retry - nextPull < 0) {
+                nextPull = retry;
+            }
             boolean pullDue = pullAsked || now >= nextPull;
             if (now >= nextHeartbeat) {
                 nextHeartbeat = now + config.heartbeatIntervalMs * 1_000_000L;
@@ -402,6 +450,7 @@ public final class Pep implements AutoCloseable {
                 nextRecords = now + RECORDS_NS;
                 shipRecords();
             }
+            sweepPermits();
             synchronized (timingLock) {
                 timing.nextPull = nextPull;
                 timing.nextHeartbeat = nextHeartbeat;
@@ -479,9 +528,14 @@ public final class Pep implements AutoCloseable {
     private void serviceFailed() {
         if (config.mode == Mode.CENTRAL && config.permitCacheMs > 0) {
             serviceFailing.set(true);
-            synchronized (permitsLock) {
-                permits.clear();
-            }
+            clearPermits();
+        }
+    }
+
+    private void clearPermits() {
+        synchronized (permitsLock) {
+            permits.clear();
+            permitsGeneration++;
         }
     }
 
@@ -493,6 +547,12 @@ public final class Pep implements AutoCloseable {
             if (held != null) {
                 body.put("syncToken", held.policyToken);
                 body.put("policyCount", held.policies.size());
+                if (held.revision != null) {
+                    // Only once the service has sent a revision: an older
+                    // service never sees the member, and stays current by
+                    // the sync token alone.
+                    body.put("policyRevision", held.revision.longValue());
+                }
             }
         }
         body.put("decisions", counters.decisions.get());
@@ -530,19 +590,60 @@ public final class Pep implements AutoCloseable {
         return false;
     }
 
-    private boolean pullResult() throws PepException {
+    private enum Pulled { CHANGED, UNCHANGED, DEFERRED }
+
+    private Pulled pullResult() throws PepException {
+        synchronized (pullLock) {
+            return pullResultLocked();
+        }
+    }
+
+    private Pulled pullResultLocked() throws PepException {
         if (config.mode == Mode.LOCAL) {
             Local.Held current;
             synchronized (heldLock) {
                 current = held;
             }
             Local.Pull fresh = Local.pull(credential, config.base(), config.name, current);
+            if (fresh.deferred) {
+                long period = pollPeriodNs();
+                long delay = fresh.retryAfterMs == null ? period
+                        : Math.min(period, Math.max(TICK_NS, Math.min(fresh.retryAfterMs, period / 1_000_000L) * 1_000_000L));
+                retryAt.set(System.nanoTime() + delay);
+                return Pulled.DEFERRED;
+            }
+            if (fresh.refused != null) {
+                // Not an error: an older answer (another node a moment
+                // behind) is discarded and the held set kept.
+                counters.policySetsRefused.incrementAndGet();
+            }
             if (fresh.held != null) {
+                // The revision compare (in Local.pull, against current) and
+                // this install are one step: the set is installed only over
+                // the very set it was compared with. pullLock makes that
+                // always so; the check keeps it so if anything else installs.
+                // The count of agreeing answers that went back is part of
+                // what is held, so it is counted, and a lower floor adopted,
+                // in this same step.
                 synchronized (heldLock) {
-                    held = fresh.held;
+                    if (held == current) {
+                        held = fresh.held;
+                    } else {
+                        return Pulled.UNCHANGED;
+                    }
                 }
             }
-            return fresh.changed;
+            // Once per state change, not on every poll: when answers start
+            // going back to a given revision and token, and when a lower
+            // floor is adopted.
+            if (fresh.regressionStarted != null) {
+                LOG.log(System.Logger.Level.WARNING, "iya-pep " + config.name + ": " + fresh.regressionStarted
+                        + "; kept until " + Local.REGRESSION_AGREEMENTS + " answers in a row agree");
+            }
+            if (fresh.adopted != null) {
+                LOG.log(System.Logger.Level.WARNING, "iya-pep " + config.name + ": " + fresh.adopted);
+            }
+            return fresh.changed ? Pulled.CHANGED : Pulled.UNCHANGED;
         }
         String token;
         synchronized (rootsLock) {
@@ -555,12 +656,17 @@ public final class Pep implements AutoCloseable {
                 subjectRoots = fresh.roots;
             }
         }
-        return fresh != null;
+        return fresh != null ? Pulled.CHANGED : Pulled.UNCHANGED;
     }
 
     private boolean pullCounted() throws PepException {
         try {
-            boolean changed = pullResult();
+            Pulled pulled = pullResult();
+            if (pulled == Pulled.DEFERRED) {
+                counters.pullsDeferred.incrementAndGet();
+                return false;
+            }
+            boolean changed = pulled == Pulled.CHANGED;
             long now = System.nanoTime();
             counters.pulls.incrementAndGet();
             synchronized (timingLock) {
@@ -600,13 +706,20 @@ public final class Pep implements AutoCloseable {
     }
 
     private Decision decideCentral(Subject subject, Access access) {
+        long generation;
+        synchronized (permitsLock) {
+            generation = permitsGeneration;
+        }
         Set<String> roots;
         synchronized (rootsLock) {
             roots = subjectRoots;
         }
         ObjectNode body = Bodies.evaluationBody(declaredOnly(subject, roots), access, config.application, config.supportedObligations);
         long cacheFor = config.permitCacheMs;
-        String cacheKey = body.toString();
+        // The key is the request with every object's members in key order,
+        // so the same properties handed over in another order are the same
+        // (subject, action, resource) and hit the cache.
+        String cacheKey = Json.canonical(body);
         if (cacheFor > 0 && !serviceFailing.get()) {
             synchronized (permitsLock) {
                 CachedPermit cached = permits.get(cacheKey);
@@ -682,10 +795,36 @@ public final class Pep implements AutoCloseable {
         }
         if (cacheFor > 0 && decision.isPermit()) {
             synchronized (permitsLock) {
-                permits.put(cacheKey, new CachedPermit(System.nanoTime(), decision.copy()));
+                // A clear since this request began means the Permit may
+                // answer a policy that is no longer in force: not cached.
+                if (generation == permitsGeneration && !serviceFailing.get()) {
+                    long now = System.nanoTime();
+                    // At most once per lifetime, an insert first drops every
+                    // expired Permit; the worker's tick does the same.
+                    if (now - permitsSwept >= cacheFor * 1_000_000L) {
+                        sweepPermitsLocked(now);
+                    }
+                    permits.put(cacheKey, new CachedPermit(now, decision.copy()));
+                }
             }
         }
         return decision;
+    }
+
+    /** Drops every expired Permit. */
+    void sweepPermits() {
+        if (config.permitCacheMs <= 0) {
+            return;
+        }
+        synchronized (permitsLock) {
+            sweepPermitsLocked(System.nanoTime());
+        }
+    }
+
+    private void sweepPermitsLocked(long now) {
+        long ttl = config.permitCacheMs * 1_000_000L;
+        permits.values().removeIf(cached -> now - cached.at >= ttl);
+        permitsSwept = now;
     }
 
     private Decision decideLocal(Subject subject, Access access) {
@@ -818,6 +957,22 @@ public final class Pep implements AutoCloseable {
         boolean stop;
     }
 
+    /** A LinkedHashMap in access order, capped: the least recently used entry goes first. */
+    private static final class PermitCache extends LinkedHashMap<String, CachedPermit> {
+        private static final long serialVersionUID = 1L;
+        private final long cap;
+
+        PermitCache(long cap) {
+            super(16, 0.75f, true);
+            this.cap = cap;
+        }
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedPermit> eldest) {
+            return size() > cap;
+        }
+    }
+
     private static final class CachedPermit {
         final long at;
         final Decision decision;
@@ -837,6 +992,8 @@ public final class Pep implements AutoCloseable {
         final AtomicLong pulls = new AtomicLong();
         final AtomicLong pullsChanged = new AtomicLong();
         final AtomicLong pullFailures = new AtomicLong();
+        final AtomicLong pullsDeferred = new AtomicLong();
+        final AtomicLong policySetsRefused = new AtomicLong();
         final AtomicLong heartbeats = new AtomicLong();
         final AtomicLong heartbeatFailures = new AtomicLong();
         final AtomicLong registrations = new AtomicLong();

@@ -21,11 +21,21 @@ public final class Script {
     public final ArrayDeque<Scripted> evaluations = new ArrayDeque<>();
     public int evaluationStatus = 200;
     public JsonNode evaluationBody = Json.MAPPER.createObjectNode().put("decision", true);
+    /** When set, and nothing is scripted, the evaluation answer is this function of the request body. */
+    public java.util.function.Function<JsonNode, JsonNode> evaluator;
     /** The heartbeat's status and {@code current}. */
     public int heartbeatStatus = 200;
     public boolean heartbeatCurrent = true;
     public final List<JsonNode> policies = new ArrayList<>();
     public String policyToken = "p1";
+    /**
+     * The repository revision the policy pull carries, in the body and the
+     * {@code Policy-Revision} header (200 and 304). Null is a service from
+     * before revisions, which sends neither.
+     */
+    public Long policyRevision;
+    /** Answers for {@code GET /xacml/pep/policies}, taken in order before the fields above are used. */
+    public final ArrayDeque<PolicyReply> policyReplies = new ArrayDeque<>();
     public final List<JsonNode> catalogueRows = new ArrayList<>();
     public String catalogueToken = "c1";
     public boolean obligationsProfile;
@@ -42,6 +52,28 @@ public final class Script {
         public Scripted(int status, JsonNode body, List<String[]> headers) {
             this.status = status;
             this.body = body;
+            this.headers = headers == null ? List.of() : headers;
+        }
+    }
+
+    /**
+     * One scripted policy answer. A 200 carries {@code token}, {@code revision}
+     * (when not null) and {@code policies}; a 304 the {@code Policy-Revision}
+     * header (when not null); anything else an OAuth error body. {@code headers}
+     * are added as they are.
+     */
+    public static final class PolicyReply {
+        public final int status;
+        public final String token;
+        public final Long revision;
+        public final List<JsonNode> policies;
+        public final List<String[]> headers;
+
+        public PolicyReply(int status, String token, Long revision, List<JsonNode> policies, List<String[]> headers) {
+            this.status = status;
+            this.token = token;
+            this.revision = revision;
+            this.policies = policies == null ? List.of() : policies;
             this.headers = headers == null ? List.of() : headers;
         }
     }
@@ -110,23 +142,15 @@ public final class Script {
             return json(heartbeatStatus, body);
         }
         if ("GET".equals(request.method) && "/xacml/pep/policies".equals(path)) {
+            PolicyReply scripted = policyReplies.pollFirst();
+            if (scripted != null) {
+                return policyReply(scripted);
+            }
             String etag = "\"" + policyToken + "\"";
             if (etag.equals(request.header("If-None-Match"))) {
-                return new Reply(304, "", new ArrayList<>(List.<String[]>of(new String[] {"ETag", etag})));
+                return policyReply(new PolicyReply(304, policyToken, policyRevision, null, null));
             }
-            ObjectNode body = Json.object();
-            body.put("syncToken", policyToken);
-            body.put("root", "root");
-            ArrayNode policiesNode = Json.array();
-            for (JsonNode policy : policies) {
-                policiesNode.add(policy);
-            }
-            body.set("policies", policiesNode);
-            body.set("withheld", Json.array());
-            body.put("note", "");
-            Reply reply = json(200, body);
-            reply.headers.add(new String[] {"ETag", etag});
-            return reply;
+            return policyReply(new PolicyReply(200, policyToken, policyRevision, policies, null));
         }
         if ("GET".equals(request.method) && "/xacml/pep/authzen-catalogue".equals(path)) {
             String etag = "\"" + catalogueToken + "\"";
@@ -169,6 +193,9 @@ public final class Script {
             Scripted scripted = evaluations.pollFirst();
             int status = scripted == null ? evaluationStatus : scripted.status;
             JsonNode value = scripted == null ? evaluationBody : scripted.body;
+            if (scripted == null && evaluator != null) {
+                value = evaluator.apply(request.json());
+            }
             Reply reply = json(status, value);
             if (scripted != null) {
                 reply.headers.addAll(scripted.headers);
@@ -193,6 +220,39 @@ public final class Script {
             return json(200, body);
         }
         return json(404, Json.MAPPER.createObjectNode().put("error", "not_found"));
+    }
+
+    private static Reply policyReply(PolicyReply scripted) {
+        String etag = "\"" + scripted.token + "\"";
+        Reply reply;
+        if (scripted.status == 304) {
+            reply = new Reply(304, "", new ArrayList<>(List.<String[]>of(new String[] {"ETag", etag})));
+        } else if (scripted.status == 200) {
+            ObjectNode body = Json.object();
+            body.put("syncToken", scripted.token);
+            if (scripted.revision != null) {
+                body.put("revision", scripted.revision.longValue());
+            }
+            body.put("root", "root");
+            ArrayNode policiesNode = Json.array();
+            for (JsonNode policy : scripted.policies) {
+                policiesNode.add(policy);
+            }
+            body.set("policies", policiesNode);
+            body.set("withheld", Json.array());
+            body.put("note", "");
+            reply = json(200, body);
+            reply.headers.add(new String[] {"ETag", etag});
+        } else {
+            reply = json(scripted.status, Json.MAPPER.createObjectNode()
+                    .put("error", scripted.status == 503 ? "temporarily_unavailable" : "server_error")
+                    .put("error_description", "scripted"));
+        }
+        if (scripted.revision != null && (scripted.status == 200 || scripted.status == 304)) {
+            reply.headers.add(new String[] {"Policy-Revision", Long.toString(scripted.revision)});
+        }
+        reply.headers.addAll(scripted.headers);
+        return reply;
     }
 
     private static Reply json(int status, JsonNode value) {
